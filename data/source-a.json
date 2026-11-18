@@ -1,0 +1,7 @@
+[
+  { "id": 1, "name": "Ana Popescu", "position": "Backend developer", "department": "Engineering", "salary": 3200 },
+  { "id": 2, "name": "Ion Rusu", "position": "QA engineer", "department": "Engineering", "salary": 2500 },
+  { "id": 3, "name": "Maria Ciobanu", "position": "Product manager", "department": "Product", "salary": 3600 },
+  { "id": 4, "name": "Victor Lungu", "position": "DevOps engineer", "department": "Engineering", "salary": 3400 },
+  { "id": 5, "name": "Elena Cojocaru", "position": "Designer", "department": "Product", "salary": 2800 }
+]
