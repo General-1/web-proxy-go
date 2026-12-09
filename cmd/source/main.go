@@ -20,6 +20,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"webproxy/internal/httpx"
@@ -70,7 +71,7 @@ func main() {
 	}
 	log.Printf("loaded %d employee(s) from %s (%s)", len(s.employees), *file, s.format)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	for _, e := range s.employees {

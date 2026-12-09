@@ -1,0 +1,8 @@
+.git
+.github
+bin
+run
+infra
+docs
+scripts
+*.md

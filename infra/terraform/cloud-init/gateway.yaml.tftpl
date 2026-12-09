@@ -1,0 +1,59 @@
+#cloud-config
+# Gateway instance: nginx (port 80, public) -> Go proxy (port 8080, private).
+package_update: true
+packages: [nginx]
+
+write_files:
+  - path: /etc/nginx/sites-available/default
+    content: |
+      upstream webproxy {
+          server 127.0.0.1:8080;
+          keepalive 32;
+      }
+      server {
+          listen 80 default_server;
+          listen [::]:80 default_server;
+          client_max_body_size 1m;
+          location / {
+              proxy_pass http://webproxy;
+              proxy_http_version 1.1;
+              proxy_set_header Connection "";
+              proxy_set_header Host $host;
+              proxy_set_header X-Real-IP $remote_addr;
+              proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+              proxy_read_timeout 30s;
+          }
+      }
+
+  # Secret: only root and the service can read it.
+  - path: /etc/webproxy/proxy.env
+    permissions: "0640"
+    content: |
+      REDIS_URL=${redis_url}
+
+  - path: /etc/systemd/system/webproxy-proxy.service
+    content: |
+      [Unit]
+      Description=web proxy (cache + round robin in front of the DW nodes)
+      After=network-online.target
+      Wants=network-online.target
+      # The binary arrives with scripts/deploy-vms.ps1.
+      ConditionPathExists=/opt/webproxy/proxy
+
+      [Service]
+      User=webproxy
+      EnvironmentFile=/etc/webproxy/proxy.env
+      ExecStart=/opt/webproxy/proxy -addr :8080 -backends ${backends} -ttl ${cache_ttl}
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - useradd --system --no-create-home --shell /usr/sbin/nologin webproxy
+  - chgrp webproxy /etc/webproxy/proxy.env
+  - mkdir -p /opt/webproxy
+  - systemctl daemon-reload
+  - systemctl enable webproxy-proxy
+  - systemctl restart nginx

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -26,7 +27,9 @@ func main() {
 	backends := flag.String("backends", "http://localhost:8081,http://localhost:8082", "comma-separated DW node URLs")
 	ttl := flag.Duration("ttl", 10*time.Second, "how long a cached response stays valid")
 	healthEvery := flag.Duration("health", 2*time.Second, "how often to health-check the nodes")
-	redisAddr := flag.String("redis", "", "Redis address (e.g. localhost:6379) for the cache and client records; empty = in memory")
+	redisAddr := flag.String("redis", os.Getenv("REDIS_URL"),
+		"Redis for the cache and client records: host:port, redis://:pass@host:port or rediss://:pass@host:port (TLS); "+
+			"defaults to $REDIS_URL; empty = in memory")
 	maxEntries := flag.Int("cache-size", 1000, "maximum entries of the in-memory cache")
 	flag.Parse()
 
@@ -47,18 +50,32 @@ func main() {
 	var cache proxy.Cache = proxy.NewMemoryCache(*maxEntries)
 	var clients proxy.ClientStore = proxy.NewMemoryClients()
 	if *redisAddr != "" {
-		rdb := redis.NewClient(&redis.Options{Addr: *redisAddr})
-		ping, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := rdb.Ping(ping).Err()
-		cancel()
+		opt, err := proxy.RedisOptions(*redisAddr)
 		if err != nil {
-			log.Fatalf("Redis at %s is unreachable: %v (start Redis, or run without -redis to keep everything in memory)", *redisAddr, err)
+			log.Fatal(err)
 		}
+		rdb := redis.NewClient(opt)
+		// A managed Redis in the cloud can take a few seconds to accept the
+		// first connection, so try for a while before giving up.
+		for attempt := 1; ; attempt++ {
+			ping, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			err = rdb.Ping(ping).Err()
+			cancel()
+			if err == nil {
+				break
+			}
+			if attempt == 5 {
+				log.Fatalf("Redis at %s is unreachable: %v (start Redis, or run without -redis to keep everything in memory)", proxy.RedisDisplay(opt), err)
+			}
+			log.Printf("Redis at %s not ready (%v), retrying", proxy.RedisDisplay(opt), err)
+			time.Sleep(2 * time.Second)
+		}
+		log.Printf("using Redis at %s", proxy.RedisDisplay(opt))
 		cache, clients = proxy.NewRedisCache(rdb), proxy.NewRedisClients(rdb)
 		defer rdb.Close()
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	go balancer.RunHealthChecks(ctx, *healthEvery)
 

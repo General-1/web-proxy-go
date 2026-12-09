@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"webproxy/internal/dw"
@@ -38,7 +39,7 @@ func main() {
 	svc := dw.NewService(dw.NewStore())
 	sync := dw.NewSync(node, splitList(*peers), svc)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
 	// Catch up with the peers before accepting clients, so a node that

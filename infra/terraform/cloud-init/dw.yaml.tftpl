@@ -1,0 +1,64 @@
+#cloud-config
+# DW instance: three data-warehouse nodes (8081-8083) and the two data sources.
+# No public IP; the proxy on the gateway reaches the nodes on the private network.
+
+write_files:
+%{ for i in [1, 2, 3] ~}
+  - path: /etc/webproxy/dw${i}.env
+    content: |
+      ADDR=:808${i}
+      NAME=dw${i}
+      PEERS=${join(",", [for j in [1, 2, 3] : "http://127.0.0.1:808${j}" if j != i])}
+      DELAY=${dw_delay}
+%{ endfor ~}
+%{ for s in ["a", "b"] ~}
+  - path: /etc/webproxy/source-${s}.env
+    content: |
+      FILE=/var/lib/webproxy/source-${s}.${s == "a" ? "json" : "xml"}
+      TARGET=${proxy_url}
+      NAME=source-${s}
+%{ endfor ~}
+
+  - path: /etc/systemd/system/webproxy-dw@.service
+    content: |
+      [Unit]
+      Description=DW node %i
+      After=network-online.target
+      Wants=network-online.target
+      ConditionPathExists=/opt/webproxy/dw
+
+      [Service]
+      User=webproxy
+      EnvironmentFile=/etc/webproxy/dw%i.env
+      ExecStart=/opt/webproxy/dw -addr $${ADDR} -name $${NAME} -peers $${PEERS} -delay $${DELAY}
+      Restart=always
+      RestartSec=3
+
+      [Install]
+      WantedBy=multi-user.target
+
+  - path: /etc/systemd/system/webproxy-source@.service
+    content: |
+      [Unit]
+      Description=data source %i
+      After=network-online.target webproxy-dw@1.service
+      Wants=network-online.target
+      ConditionPathExists=/opt/webproxy/source
+
+      [Service]
+      User=webproxy
+      WorkingDirectory=/var/lib/webproxy
+      EnvironmentFile=/etc/webproxy/source-%i.env
+      ExecStart=/opt/webproxy/source -file $${FILE} -target $${TARGET} -name $${NAME}
+      Restart=always
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - useradd --system --no-create-home --shell /usr/sbin/nologin webproxy
+  - mkdir -p /opt/webproxy /var/lib/webproxy
+  - chown webproxy:webproxy /var/lib/webproxy
+  - systemctl daemon-reload
+  - systemctl enable webproxy-dw@1 webproxy-dw@2 webproxy-dw@3 webproxy-source@a webproxy-source@b

@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars (git-ignored) and fill in.
+admin_cidr = "203.0.113.7/32" # your public IP: curl.exe https://api.ipify.org
+region     = "eu-central-1"
+
+# Stage A (EC2) and Stage B (ECS Fargate) can run together or one at a time.
+enable_vms        = true
+enable_containers = false

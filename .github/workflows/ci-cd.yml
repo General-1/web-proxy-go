@@ -1,0 +1,143 @@
+# CI: every push and pull request to main is built and tested (Go code,
+#     whole system in docker compose, Terraform against a mocked AWS).
+# CD: a push to main that passed CI is packaged as Docker images, pushed to
+#     Amazon ECR and rolled out on ECS Fargate, then smoke-tested on the
+#     public URL.
+#
+# CD needs these repository variables (Settings > Secrets and variables >
+# Actions > Variables), all printed by `terraform output github_variables`:
+#   AWS_ROLE_ARN, AWS_REGION, ECS_CLUSTER, ECR_REGISTRY, ECR_PREFIX
+# No access keys are stored: GitHub proves its identity to AWS with OIDC.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: gofmt
+        run: test -z "$(gofmt -l ./cmd ./internal)" || { gofmt -l ./cmd ./internal; exit 1; }
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      - name: Unit tests (race detector)
+        run: go test -race -count=1 ./...
+
+      - name: Integration test (whole system in docker compose)
+        run: |
+          docker compose up -d --build
+          scripts/smoke-test.sh http://localhost:8080
+
+      - name: Container logs
+        if: always()
+        run: docker compose logs --no-color --tail=50 || true
+
+  terraform:
+    name: Terraform checks
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: infra/terraform
+    steps:
+      - uses: actions/checkout@v7
+      - uses: hashicorp/setup-terraform@v4
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - name: terraform test (plans both stages against a mocked AWS)
+        run: terraform test
+
+  deploy:
+    name: Deploy to AWS ECS
+    needs: [test, terraform]
+    # Only for main, and only once the AWS variables exist (see the header).
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && vars.AWS_ROLE_ARN != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # OIDC token for configure-aws-credentials
+    concurrency:
+      group: deploy-aws
+      cancel-in-progress: false
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      CLUSTER: ${{ vars.ECS_CLUSTER }}
+      REGISTRY: ${{ vars.ECR_REGISTRY }}
+      PREFIX: ${{ vars.ECR_PREFIX }}
+      TAG: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: AWS login (OIDC)
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push images
+        run: |
+          for svc in dw proxy source; do
+            docker build --build-arg SERVICE=$svc \
+              -t "$REGISTRY/$PREFIX-$svc:$TAG" -t "$REGISTRY/$PREFIX-$svc:latest" .
+            docker push --all-tags "$REGISTRY/$PREFIX-$svc"
+          done
+
+      - name: Roll out new task definitions
+        run: |
+          deploy() { # service image-name
+            td=$(aws ecs describe-services --cluster "$CLUSTER" --services "$1" \
+                   --query 'services[?status==`ACTIVE`].taskDefinition | [0]' --output text 2>/dev/null || true)
+            if [ -z "$td" ] || [ "$td" = "None" ]; then
+              echo "::warning::ECS service $1 does not exist yet: run terraform apply with enable_containers = true"
+              return 1
+            fi
+            # Same task definition, new image.
+            aws ecs describe-task-definition --task-definition "$td" --query taskDefinition \
+              | jq --arg img "$REGISTRY/$PREFIX-$2:$TAG" '.containerDefinitions[0].image = $img
+                  | {family, containerDefinitions, executionRoleArn, networkMode, requiresCompatibilities, cpu, memory, runtimePlatform}
+                  | with_entries(select(.value != null))' > td.json
+            new=$(aws ecs register-task-definition --cli-input-json file://td.json \
+                    --query taskDefinition.taskDefinitionArn --output text)
+            aws ecs update-service --cluster "$CLUSTER" --service "$1" --task-definition "$new" \
+              --query service.serviceName --output text
+          }
+          # DW nodes one at a time: a restarted node copies the data from the
+          # peers that are still running, so nothing is lost.
+          for n in dw1 dw2 dw3; do
+            deploy $n dw || exit 0
+            aws ecs wait services-stable --cluster "$CLUSTER" --services $n
+          done
+          deploy proxy proxy
+          deploy source-a source
+          deploy source-b source
+          aws ecs wait services-stable --cluster "$CLUSTER" --services proxy source-a source-b
+
+      - name: Smoke test on AWS
+        run: |
+          DNS=$(aws elbv2 describe-load-balancers --names "$CLUSTER-alb" \
+                  --query 'LoadBalancers[0].DNSName' --output text 2>/dev/null || true)
+          if [ -z "$DNS" ] || [ "$DNS" = "None" ]; then echo "no load balancer yet, skipping"; exit 0; fi
+          echo "### Deployed to http://$DNS" >> "$GITHUB_STEP_SUMMARY"
+          scripts/smoke-test.sh "http://$DNS"

@@ -1,5 +1,9 @@
 # Web proxy in Go (Lab 2: Web proxy, realizarea transparenței în distribuire)
 
+**Cloud lab (AWS: EC2, ECS Fargate, ElastiCache, CI/CD, Terraform):** see
+[docs/CLOUD.md](docs/CLOUD.md). Run everything in containers locally with
+`docker compose up --build`.
+
 ```
 internal/model/      Employee, EmployeePatch, EmployeeList, Changes (JSON + XML tags)
 internal/httpx/      content negotiation (Accept), body decoding (Content-Type), error replies

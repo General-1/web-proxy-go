@@ -1,0 +1,45 @@
+# The whole system in containers, the same layout as on AWS ECS Fargate:
+#   docker compose up --build
+#   go run ./cmd/client list            (the proxy is on localhost:8080)
+x-dw: &dw
+  build: { context: ., args: { SERVICE: dw } }
+  image: webproxy-dw
+  restart: unless-stopped
+
+x-source: &source
+  build: { context: ., args: { SERVICE: source } }
+  image: webproxy-source
+  restart: unless-stopped
+  depends_on: [proxy]
+
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+
+  dw1:
+    <<: *dw
+    command: ["-addr", ":8081", "-name", "dw1", "-delay", "200ms", "-peers", "http://dw2:8081,http://dw3:8081"]
+  dw2:
+    <<: *dw
+    command: ["-addr", ":8081", "-name", "dw2", "-delay", "200ms", "-peers", "http://dw1:8081,http://dw3:8081"]
+  dw3:
+    <<: *dw
+    command: ["-addr", ":8081", "-name", "dw3", "-delay", "200ms", "-peers", "http://dw1:8081,http://dw2:8081"]
+
+  proxy:
+    build: { context: ., args: { SERVICE: proxy } }
+    image: webproxy-proxy
+    restart: unless-stopped
+    command: ["-addr", ":8080", "-backends", "http://dw1:8081,http://dw2:8081,http://dw3:8081"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+    ports: ["8080:8080"]
+    depends_on: [redis, dw1, dw2, dw3]
+
+  source-a:
+    <<: *source
+    command: ["-file", "data/source-a.json", "-target", "http://proxy:8080", "-name", "source-a"]
+  source-b:
+    <<: *source
+    command: ["-file", "data/source-b.xml", "-target", "http://proxy:8080", "-name", "source-b"]
