@@ -2,7 +2,9 @@
 #     whole system in docker compose, Terraform against a mocked AWS).
 # CD: a push to main that passed CI is packaged as Docker images, pushed to
 #     Amazon ECR and rolled out on ECS Fargate, then smoke-tested on the
-#     public URL.
+#     public URL. The rollout is skipped when ECS already runs what the push
+#     would build (only docs, scripts, Terraform or the client changed since
+#     the running commit). Actions > CI/CD > Run workflow deploys anyway.
 #
 # CD needs these repository variables (Settings > Secrets and variables >
 # Actions > Variables), all printed by `terraform output github_variables`:
@@ -87,6 +89,8 @@ jobs:
       TAG: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # full history: the next steps compare with the running commit
 
       - name: AWS login (OIDC)
         uses: aws-actions/configure-aws-credentials@v6
@@ -94,9 +98,76 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
 
+      # The rollout takes about 12 minutes, so it runs only when the containers
+      # would change. ECS is asked which commit and task definitions it runs.
+      - name: Compare with what ECS is running
+        id: check
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          verdict() { # true|false reason
+            echo "deploy=$1" >> "$GITHUB_OUTPUT"
+            if [ "$1" = true ]; then msg="Rolling out: $2"; else msg="Rollout skipped: $2"; fi
+            echo "$msg"
+            echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+            [ "$1" = true ] || echo "::notice title=Rollout skipped::$2"
+            exit 0
+          }
+          # Prints the commit whose images all six services run, or else the
+          # reason there is no single one (then the rollout runs, to be safe).
+          running_commit() {
+            local out name td count state family latest image tag sha="" n=0
+            out=$(aws ecs describe-services --cluster "$CLUSTER" \
+                    --services dw1 dw2 dw3 proxy source-a source-b \
+                    --query 'services[?status==`ACTIVE`].[serviceName, taskDefinition, length(deployments), deployments[?status==`PRIMARY`] | [0].rolloutState]' \
+                    --output text) \
+              || { echo "the ECS services cannot be read (Stage B not created yet?)"; return 1; }
+            while read -r name td count state; do
+              [ -n "$name" ] || continue
+              n=$((n + 1))
+              # A service's task definition is only what it was asked to run. It
+              # runs it once that rollout has completed, so a rollout that failed
+              # or never finished is retried, not taken as done.
+              [ "$count" = 1 ] && [ "$state" = COMPLETED ] \
+                || { echo "the last rollout of $name has not completed ($count deployment(s), state $state)"; return 1; }
+              family=${td##*/}; family=${family%:*}
+              latest=$(aws ecs describe-task-definition --task-definition "$family" \
+                         --query taskDefinition.taskDefinitionArn --output text) \
+                || { echo "cannot read the task definitions of $family"; return 1; }
+              [ "$latest" = "$td" ] \
+                || { echo "$family has a newer task definition than the running one (from terraform apply or by hand, or a rollout that stopped)"; return 1; }
+              image=$(aws ecs describe-task-definition --task-definition "$td" \
+                        --query 'taskDefinition.containerDefinitions[0].image' --output text) \
+                || { echo "cannot read the task definition $td"; return 1; }
+              tag=${image##*:}
+              [[ $tag =~ ^[0-9a-f]{40}$ ]] || { echo "$family runs the image tag '$tag', not a commit"; return 1; }
+              [ -z "$sha" ] || [ "$sha" = "$tag" ] || { echo "the services run different commits"; return 1; }
+              sha=$tag
+            done <<< "$out"
+            [ "$n" -eq 6 ] || { echo "not all six ECS services exist"; return 1; }
+            echo "$sha"
+          }
+
+          [ "$EVENT" != workflow_dispatch ] || verdict true "the workflow was started by hand"
+          running=$(running_commit) || verdict true "$running"
+          short=${running:0:7}
+          git cat-file -e "$running^{commit}" 2>/dev/null \
+            || verdict true "ECS runs $short, a commit that is not in this history"
+          changed=$(bash scripts/container-changes.sh "$running" "$GITHUB_SHA") \
+            || verdict true "cannot compare $short with this commit"
+          if [ -n "$changed" ]; then
+            mapfile -t files <<< "$changed"
+            more=""; [ "${#files[@]}" -le 5 ] || more=" and $(( ${#files[@]} - 5 )) more"
+            verdict true "${#files[@]} file(s) built into the containers changed since $short, which ECS runs: ${files[*]:0:5}$more"
+          fi
+          verdict false "ECS already runs $short, and nothing built into the containers changed since then"
+
       - uses: aws-actions/amazon-ecr-login@v2
+        if: steps.check.outputs.deploy == 'true'
 
       - name: Build and push images
+        if: steps.check.outputs.deploy == 'true'
         run: |
           for svc in dw proxy source; do
             docker build --build-arg SERVICE=$svc \
@@ -105,19 +176,42 @@ jobs:
           done
 
       - name: Roll out new task definitions
+        if: steps.check.outputs.deploy == 'true'
         run: |
+          set -euo pipefail
+          # Before Stage B exists there is nothing to update: the images pushed
+          # above are what its first tasks will pull. Any other error fails.
+          if ! active=$(aws ecs describe-services --cluster "$CLUSTER" \
+                          --services dw1 dw2 dw3 proxy source-a source-b \
+                          --query 'length(services[?status==`ACTIVE`])' --output text 2> err.txt); then
+            grep -q ClusterNotFoundException err.txt || { cat err.txt >&2; exit 1; }
+            active=0
+          fi
+          if [ "$active" = 0 ]; then
+            echo "::warning::The ECS services do not exist yet: run terraform apply with enable_containers = true"
+            exit 0
+          fi
+          [ "$active" = 6 ] || { echo "::error::Only $active of the six ECS services exist: run terraform apply"; exit 1; }
+          # Every field a task definition accepts (this CLI's own list), so that
+          # settings applied with Terraform are carried over too.
+          writable=$(aws ecs register-task-definition --generate-cli-skeleton input | jq -c keys)
           deploy() { # service image-name
+            local td family src new
             td=$(aws ecs describe-services --cluster "$CLUSTER" --services "$1" \
-                   --query 'services[?status==`ACTIVE`].taskDefinition | [0]' --output text 2>/dev/null || true)
-            if [ -z "$td" ] || [ "$td" = "None" ]; then
-              echo "::warning::ECS service $1 does not exist yet: run terraform apply with enable_containers = true"
-              return 1
+                   --query 'services[?status==`ACTIVE`].taskDefinition | [0]' --output text)
+            # The newest task definition of the service (terraform apply may have
+            # registered one since the last rollout), with the new image. If the
+            # family has none active (a failed terraform apply deregistered it),
+            # the one the service runs can still be read: copy that instead.
+            family=${td##*/}; family=${family%:*}
+            if ! src=$(aws ecs describe-task-definition --task-definition "$family" --query taskDefinition 2> err.txt); then
+              grep -q "Unable to describe task definition" err.txt || { cat err.txt >&2; exit 1; }
+              echo "::warning::$family has no active task definition (did terraform apply fail?): copying ${td##*/}"
+              src=$(aws ecs describe-task-definition --task-definition "$td" --query taskDefinition)
             fi
-            # Same task definition, new image.
-            aws ecs describe-task-definition --task-definition "$td" --query taskDefinition \
-              | jq --arg img "$REGISTRY/$PREFIX-$2:$TAG" '.containerDefinitions[0].image = $img
-                  | {family, containerDefinitions, executionRoleArn, networkMode, requiresCompatibilities, cpu, memory, runtimePlatform}
-                  | with_entries(select(.value != null))' > td.json
+            jq --arg img "$REGISTRY/$PREFIX-$2:$TAG" --argjson writable "$writable" \
+               '.containerDefinitions[0].image = $img
+                | with_entries(select((.key | IN($writable[])) and .value != null))' <<< "$src" > td.json
             new=$(aws ecs register-task-definition --cli-input-json file://td.json \
                     --query taskDefinition.taskDefinitionArn --output text)
             aws ecs update-service --cluster "$CLUSTER" --service "$1" --task-definition "$new" \
@@ -126,7 +220,7 @@ jobs:
           # DW nodes one at a time: a restarted node copies the data from the
           # peers that are still running, so nothing is lost.
           for n in dw1 dw2 dw3; do
-            deploy $n dw || exit 0
+            deploy $n dw
             aws ecs wait services-stable --cluster "$CLUSTER" --services $n
           done
           deploy proxy proxy
@@ -134,10 +228,11 @@ jobs:
           deploy source-b source
           aws ecs wait services-stable --cluster "$CLUSTER" --services proxy source-a source-b
 
+      # Also when the rollout was skipped: it checks the live system.
       - name: Smoke test on AWS
         run: |
           DNS=$(aws elbv2 describe-load-balancers --names "$CLUSTER-alb" \
                   --query 'LoadBalancers[0].DNSName' --output text 2>/dev/null || true)
           if [ -z "$DNS" ] || [ "$DNS" = "None" ]; then echo "no load balancer yet, skipping"; exit 0; fi
-          echo "### Deployed to http://$DNS" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Smoke-tested http://$DNS" >> "$GITHUB_STEP_SUMMARY"
           scripts/smoke-test.sh "http://$DNS"
