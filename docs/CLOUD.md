@@ -95,13 +95,37 @@ flowchart LR
     subgraph gha["GitHub Actions: ci-cd.yml"]
       ci["test job<br/>gofmt, go vet, build,<br/>go test -race,<br/>docker compose + smoke test"]
       tf["terraform job<br/>fmt, validate,<br/>terraform test (mocked AWS)"]
-      ci & tf -- "both pass, main only" --> cd["deploy job<br/>OIDC role (no stored keys)<br/>docker build + push :sha, :latest<br/>new task definitions, rolling update<br/>smoke test on the ALB"]
+      ci & tf -- "both pass, main only" --> cd["deploy job<br/>OIDC role (no stored keys)<br/>compare with what ECS runs<br/>(no container change: skip to the smoke test)<br/>docker build + push :sha, :latest<br/>new task definitions, rolling update<br/>smoke test on the ALB"]
     end
     cd --> ecr[(ECR)] --> svc[ECS services]
 ```
 
 A pull request runs only the two check jobs. A failure stops the pipeline, so
 nothing is deployed.
+
+A push that changes nothing built into the containers skips the rollout,
+which takes about 12 minutes. Examples are documentation, scripts, Terraform
+or the command-line client. The deploy job asks ECS which commit its six
+services run and which task definitions they use (`scripts/container-changes.sh`
+lists what counts). It rolls out when any of these holds:
+
+- the code, the data, the Dockerfile, `go.mod` or the workflow changed since
+  that commit;
+- a newer task definition exists (from `terraform apply`, or made by hand);
+- the last rollout of a service has not completed: it failed, or is still
+  running;
+- ECS does not run one known commit.
+
+The smoke test runs either way. **Actions > CI/CD > Run workflow** always
+rolls out. Use it for changes the check cannot see:
+
+- new `golang` or `distroless` base images. They are pulled only when
+  something is rolled out.
+- a `terraform apply` that changed the cache's address or password. Tasks
+  read the Redis URL from SSM only when they start.
+
+If a push arrives while a manual run is still waiting for another deploy,
+GitHub cancels the waiting run. Start it again.
 
 ---
 
@@ -218,8 +242,9 @@ Give the tasks a minute or two to start, then:
 scripts/smoke-test.sh http://<containers_url host>
 ```
 
-From now on every push to `main` that passes the checks is rolled out
-automatically and smoke-tested.
+From now on every push to `main` that passes the checks is smoke-tested. It
+is also rolled out automatically when it changes what runs in the containers
+(see Diagram C).
 
 Useful commands:
 
@@ -277,7 +302,10 @@ remaining credits, but after that the card can be charged.
   they wrote back are not kept across deploys.
 - **HTTP only.** HTTPS on the load balancer needs a domain and an ACM
   certificate. Port 443 is the next step if you have a domain.
-- **Changing task settings.** Terraform ignores later changes to the ECS task
-  definitions (CD owns the image tag). After changing arguments in
-  `containers.tf`, run `terraform apply -replace='aws_ecs_service.svc["proxy"]'`
-  for the service concerned.
+- **Changing task settings.** Terraform does not switch the ECS services to a
+  new task definition (CD owns the image tag). After changing arguments in
+  `containers.tf`, run `terraform apply`. It registers a new task definition
+  revision, and the next pipeline run rolls it out with the current image.
+  That run can be any push to `main`, or **Run workflow**. The rollout always
+  starts from the newest revision of each family. A revision made by hand in
+  the ECS console therefore goes live too, so deregister any you do not want.
