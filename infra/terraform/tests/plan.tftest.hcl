@@ -64,6 +64,10 @@ run "stage_a_vms" {
     error_message = "the cache must be reached over TLS"
   }
   assert {
+    condition     = strcontains(aws_iam_role.github_deploy.assume_role_policy, "repo:General-1@51052252/web-proxy-go@1462593246:ref:refs/heads/main")
+    error_message = "the deploy role must accept GitHub's immutable OIDC subject for main"
+  }
+  assert {
     condition     = length(aws_ecs_service.svc) == 0
     error_message = "no ECS services in stage A"
   }

@@ -108,11 +108,21 @@ data "aws_iam_openid_connect_provider" "github" {
 
 locals {
   github_oidc_arn = var.create_github_oidc_provider ? aws_iam_openid_connect_provider.github[0].arn : data.aws_iam_openid_connect_provider.github[0].arn
+
+  # Subjects GitHub may put in the token for the main branch: the immutable
+  # form with ids (current default) and the older name-only form.
+  github_owner = split("/", var.github_repo)[0]
+  github_name  = split("/", var.github_repo)[1]
+  github_ids   = split("/", var.github_repo_ids)
+  github_subjects = [
+    "repo:${local.github_owner}@${local.github_ids[0]}/${local.github_name}@${local.github_ids[1]}:ref:refs/heads/main",
+    "repo:${var.github_repo}:ref:refs/heads/main",
+  ]
 }
 
 resource "aws_iam_role" "github_deploy" {
   name = "${local.name}-github-deploy"
-  # Only the main branch of this repository may take this role.
+  # Only the main branch of this repository (checked by its immutable ids) may take this role.
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
@@ -122,7 +132,7 @@ resource "aws_iam_role" "github_deploy" {
       Condition = {
         StringEquals = {
           "token.actions.githubusercontent.com:aud" = "sts.amazonaws.com"
-          "token.actions.githubusercontent.com:sub" = "repo:${var.github_repo}:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub" = local.github_subjects
         }
       }
     }]

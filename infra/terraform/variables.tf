@@ -16,6 +16,17 @@ variable "github_repo" {
   default     = "General-1/web-proxy-go"
 }
 
+variable "github_repo_ids" {
+  description = <<-EOT
+    "owner_id/repo_id" of that repository. GitHub puts these immutable ids in
+    the OIDC subject (repo:owner@id/name@id:...), so a deleted and re-created
+    repository with the same name cannot take the deploy role.
+    gh api repos/OWNER/REPO --jq '"\(.owner.id)/\(.id)"'
+  EOT
+  type        = string
+  default     = "51052252/1462593246"
+}
+
 variable "create_github_oidc_provider" {
   description = "An AWS account has one GitHub OIDC provider. Set false if it already exists."
   type        = bool
