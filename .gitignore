@@ -9,3 +9,7 @@ run/
 *.tfvars
 !*.tfvars.example
 crash.log
+
+# Saved Terraform plans can contain secrets.
+tfplan
+*.tfplan

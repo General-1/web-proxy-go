@@ -11,8 +11,12 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location (Split-Path $PSScriptRoot -Parent)
 
+# Runs a native program and fails on its exit code. Windows PowerShell 5.1
+# would otherwise treat any text the program writes to stderr (ssh and go
+# print notices there) as a fatal error.
 function Invoke-Checked([string]$what, [scriptblock]$cmd) {
-    & $cmd
+    $ErrorActionPreference = "Continue"
+    & $cmd 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" }
 }
 
@@ -41,12 +45,14 @@ Host webproxy-gw
     User $User
     StrictHostKeyChecking accept-new
     UserKnownHostsFile "$known"
+    LogLevel ERROR
 Host webproxy-dw
     HostName $dw
     User $User
     ProxyJump webproxy-gw
     StrictHostKeyChecking accept-new
     UserKnownHostsFile "$known"
+    LogLevel ERROR
 "@ | Set-Content -Encoding ascii $cfg
 
 function Invoke-Remote([string]$hostAlias, [string]$command) {

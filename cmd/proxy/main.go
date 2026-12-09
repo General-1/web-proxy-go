@@ -31,7 +31,14 @@ func main() {
 		"Redis for the cache and client records: host:port, redis://:pass@host:port or rediss://:pass@host:port (TLS); "+
 			"defaults to $REDIS_URL; empty = in memory")
 	maxEntries := flag.Int("cache-size", 1000, "maximum entries of the in-memory cache")
+	trustedList := flag.String("trusted-proxies", "127.0.0.1/32,::1",
+		"CIDRs of reverse proxies in front of this one (nginx, a load balancer) whose X-Forwarded-For is believed; empty = none")
 	flag.Parse()
+
+	trusted, err := proxy.ParseTrustedProxies(*trustedList)
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	log.SetPrefix("[proxy] ")
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
@@ -83,6 +90,7 @@ func main() {
 		Addr: *addr,
 		Handler: proxy.New(proxy.Config{
 			Balancer: balancer, Cache: cache, Clients: clients, TTL: *ttl,
+			TrustedProxies: trusted,
 		}),
 		ReadHeaderTimeout: 5 * time.Second,
 		// Client connections stay open between requests (HTTP keep-alive).
@@ -95,7 +103,7 @@ func main() {
 		_ = srv.Shutdown(shutdown)
 	}()
 
-	log.Printf("listening on %s -> %v, cache: %s, ttl: %s", *addr, urls, cache.Kind(), *ttl)
+	log.Printf("listening on %s -> %v, cache: %s, ttl: %s, trusted proxies: %v", *addr, urls, cache.Kind(), *ttl, trusted)
 	if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}

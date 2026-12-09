@@ -199,6 +199,8 @@ locals {
       command = [
         "-addr", ":8080", "-ttl", var.cache_ttl,
         "-backends", join(",", [for p in ["dw1", "dw2", "dw3"] : "http://${p}.${local.namespace}:8081"]),
+        # the load balancer connects from inside the VPC and adds X-Forwarded-For
+        "-trusted-proxies", aws_vpc.main.cidr_block,
       ]
       secrets = [{ name = "REDIS_URL", valueFrom = aws_ssm_parameter.redis_url[0].arn }]
     } } : {},

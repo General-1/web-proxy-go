@@ -4,15 +4,15 @@
 
 mock_provider "aws" {
   mock_data "aws_availability_zones" {
-    defaults = { names = ["eu-central-1a", "eu-central-1b", "eu-central-1c"] }
+    defaults = { names = ["eu-north-1a", "eu-north-1b", "eu-north-1c"] }
   }
   mock_data "aws_ami" {
     defaults = { id = "ami-0123456789abcdef0" }
   }
   mock_resource "aws_ecr_repository" {
     defaults = {
-      arn            = "arn:aws:ecr:eu-central-1:123456789012:repository/webproxy-x"
-      repository_url = "123456789012.dkr.ecr.eu-central-1.amazonaws.com/webproxy-x"
+      arn            = "arn:aws:ecr:eu-north-1:123456789012:repository/webproxy-x"
+      repository_url = "123456789012.dkr.ecr.eu-north-1.amazonaws.com/webproxy-x"
     }
   }
   mock_resource "aws_iam_openid_connect_provider" {
@@ -22,16 +22,16 @@ mock_provider "aws" {
     defaults = { arn = "arn:aws:iam::123456789012:role/mock" }
   }
   mock_resource "aws_ssm_parameter" {
-    defaults = { arn = "arn:aws:ssm:eu-central-1:123456789012:parameter/mock" }
+    defaults = { arn = "arn:aws:ssm:eu-north-1:123456789012:parameter/mock" }
   }
   mock_resource "aws_lb" {
-    defaults = { arn = "arn:aws:elasticloadbalancing:eu-central-1:123456789012:loadbalancer/app/mock/0123456789abcdef" }
+    defaults = { arn = "arn:aws:elasticloadbalancing:eu-north-1:123456789012:loadbalancer/app/mock/0123456789abcdef" }
   }
   mock_resource "aws_lb_target_group" {
-    defaults = { arn = "arn:aws:elasticloadbalancing:eu-central-1:123456789012:targetgroup/mock/0123456789abcdef" }
+    defaults = { arn = "arn:aws:elasticloadbalancing:eu-north-1:123456789012:targetgroup/mock/0123456789abcdef" }
   }
   mock_resource "aws_service_discovery_service" {
-    defaults = { arn = "arn:aws:servicediscovery:eu-central-1:123456789012:service/srv-mock" }
+    defaults = { arn = "arn:aws:servicediscovery:eu-north-1:123456789012:service/srv-mock" }
   }
   mock_resource "aws_elasticache_replication_group" {
     defaults = { primary_endpoint_address = "master.mock.cache.amazonaws.com" }
@@ -88,6 +88,10 @@ run "stage_b_containers" {
   assert {
     condition     = strcontains(aws_ecs_task_definition.svc["dw2"].container_definitions, "http://dw1.webproxy.local:8081,http://dw3.webproxy.local:8081")
     error_message = "dw2 must replicate to dw1 and dw3"
+  }
+  assert {
+    condition     = strcontains(aws_ecs_task_definition.svc["proxy"].container_definitions, "\"-trusted-proxies\",\"10.10.0.0/16\"")
+    error_message = "the proxy must trust X-Forwarded-For from the load balancer in the VPC"
   }
   assert {
     condition     = !strcontains(aws_ecs_task_definition.svc["proxy"].container_definitions, "rediss://")

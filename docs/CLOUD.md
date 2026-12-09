@@ -29,7 +29,7 @@ flowchart LR
     user([Client / browser]) -- "HTTP :80" --> nginx
     admin([Admin]) -. "SSH :22 (admin IP only)" .-> nginx
 
-    subgraph aws["AWS eu-central-1, VPC 10.10.0.0/16"]
+    subgraph aws["AWS eu-north-1, VPC 10.10.0.0/16"]
       subgraph gw["EC2 gateway 10.10.1.10 (Elastic IP), SG: 80 from all, 22 from admin"]
         nginx["nginx :80<br/>(reverse proxy)"] --> proxy["Go proxy :8080<br/>cache + round robin"]
       end
@@ -55,7 +55,7 @@ flowchart LR
 flowchart LR
     user([Client]) -- HTTP --> alb
 
-    subgraph aws["AWS eu-central-1, VPC 10.10.0.0/16, 2 availability zones"]
+    subgraph aws["AWS eu-north-1, VPC 10.10.0.0/16, 2 availability zones"]
       alb{{"Application Load Balancer<br/>health check /proxy/stats"}}
       subgraph ecs["ECS cluster (Fargate), private DNS webproxy.local"]
         p1["proxy task"]
@@ -129,7 +129,7 @@ Everything below runs in Windows PowerShell from the repository folder.
 4. Log the CLI in as that user:
 
    ```powershell
-   aws login --region eu-central-1
+   aws login --region eu-north-1
    ```
 
    If your CLI has no `login` command, create an access key for the user
@@ -241,7 +241,7 @@ Stage B (`enable_containers = false`, then `apply`) between demos.
 
 ## Cost
 
-Rough on-demand prices for eu-central-1. Check Billing > Free plan / Credits
+Rough on-demand prices for eu-north-1 (Stockholm). Check Billing > Free plan / Credits
 in the console for real numbers.
 
 | Running | About |

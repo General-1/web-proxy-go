@@ -1,7 +1,7 @@
 variable "region" {
-  description = "AWS region. eu-central-1 (Frankfurt) is the closest to Moldova."
+  description = "AWS region. New AWS accounts (projects) are tied to the region chosen at sign-up; this one uses eu-north-1 (Stockholm)."
   type        = string
-  default     = "eu-central-1"
+  default     = "eu-north-1"
 }
 
 variable "prefix" {

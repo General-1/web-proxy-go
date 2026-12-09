@@ -37,6 +37,9 @@ type Config struct {
 	Cache    Cache
 	Clients  ClientStore
 	TTL      time.Duration
+	// Reverse proxies in front of this one (nginx, a load balancer) whose
+	// X-Forwarded-For header is believed. Empty: the TCP peer is the client.
+	TrustedProxies TrustedProxies
 }
 
 // Proxy is the smart reverse proxy: it keeps the client connection while it
@@ -48,6 +51,7 @@ type Proxy struct {
 	clients  ClientStore
 	ttl      time.Duration
 	client   *http.Client
+	trusted  TrustedProxies
 
 	// gen is bumped on every purge. A response is stored only if no purge
 	// happened while it was being fetched, so an answer read before a write
@@ -71,6 +75,7 @@ func New(cfg Config) *Proxy {
 		cache:    cfg.Cache,
 		clients:  cfg.Clients,
 		ttl:      cfg.TTL,
+		trusted:  cfg.TrustedProxies,
 		client: &http.Client{
 			Transport: transport,
 			// Redirects are the client's business: pass them through.
@@ -101,7 +106,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if reqID == "" {
 		reqID = newID()
 	}
-	clientID := clientIdentity(r)
+	clientID, clientAddr := p.clientIdentity(r)
 	errFormat, ok := httpx.Negotiate(r.Header.Get("Accept"))
 	if !ok {
 		errFormat = httpx.JSON
@@ -122,7 +127,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if e, ok := p.cache.Get(ctx, key); ok {
 				p.hits.Add(1)
 				p.write(w, e, "HIT", reqID)
-				p.clients.Touch(ctx, clientID, r.RemoteAddr, "cache")
+				p.clients.Touch(ctx, clientID, clientAddr, "cache")
 				log.Printf("%s %s [%s] -> %d from cache (%s)", r.Method, r.URL.RequestURI(), clientID, e.Status, time.Since(start).Round(time.Microsecond))
 				return
 			}
@@ -164,7 +169,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p.write(w, entry, cacheState, reqID)
-	p.clients.Touch(ctx, clientID, r.RemoteAddr, be.URL.Host)
+	p.clients.Touch(ctx, clientID, clientAddr, be.URL.Host)
 	log.Printf("%s %s [%s] -> %s %d %s (%s)", r.Method, r.URL.RequestURI(), clientID, be.URL.Host, resp.StatusCode, cacheState, time.Since(start).Round(time.Millisecond))
 }
 
@@ -330,15 +335,19 @@ func (p *Proxy) serveStats(w http.ResponseWriter, r *http.Request) {
 	httpx.Write(w, http.StatusOK, httpx.JSON, s)
 }
 
-// clientIdentity: the X-Client-ID header if the client sends one, else its IP.
-func clientIdentity(r *http.Request) string {
+// clientIdentity: the X-Client-ID header if the client sends one, else its
+// IP. addr is where the request came from: the TCP peer (ip:port), or the
+// real client IP when a trusted proxy (nginx, the load balancer) forwarded it.
+func (p *Proxy) clientIdentity(r *http.Request) (id, addr string) {
+	ip := p.trusted.ClientAddr(r)
+	addr = r.RemoteAddr
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err != nil || host != ip {
+		addr = ip
+	}
 	if id := strings.TrimSpace(r.Header.Get("X-Client-ID")); id != "" && len(id) <= 64 {
-		return id
+		return id, addr
 	}
-	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
-		return host
-	}
-	return r.RemoteAddr
+	return ip, addr
 }
 
 func cleanHeader(h http.Header) http.Header {
